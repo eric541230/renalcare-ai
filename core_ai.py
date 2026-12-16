@@ -64,7 +64,7 @@ def check_red_flags(cat_id: int, raw_text: str = "", latest_weight: Optional[flo
         .select("food_g, weight_kg")
         .eq("cat_id", cat_id)
         .order("timestamp", desc=True)
-        .limit(2)
+        .limit(10)
         .execute()
         .data
     )

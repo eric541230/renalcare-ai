@@ -53,14 +53,16 @@ if role.startswith("🏠"):
         st.error(guardrail["mandatory_warning"])
     else:
         st.success("✅ 目前各項指標平穩，未觸發紅旗警訊。")
-
-    # 最新指標卡片
+# 最新指標卡片（自動抓取最近一筆「非空值」的紀錄）
     df = pd.DataFrame(logs_res)
-    latest = df.iloc[-1]
+    latest_w = df["weight_kg"].dropna().iloc[-1] if not df["weight_kg"].dropna().empty else cat["baseline_weight_kg"]
+    latest_f = df["food_g"].dropna().iloc[-1] if not df["food_g"].dropna().empty else 0
+    latest_water = df["water_ml"].dropna().iloc[-1] if not df["water_ml"].dropna().empty else 0
+
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("最新體重", f"{latest['weight_kg']} kg", f"{latest['weight_kg'] - cat['baseline_weight_kg']:.2f} kg (對比基準)")
-    col2.metric("最近攝食量", f"{latest['food_g']} g", f"目標 {cat['target_food_g']} g")
-    col3.metric("最近飲水量", f"{latest['water_ml']} ml", f"目標 {cat['target_water_ml']} ml")
+    col1.metric("最新體重", f"{latest_w:.2f} kg", f"{latest_w - cat['baseline_weight_kg']:.2f} kg (對比基準)")
+    col2.metric("最近攝食量", f"{latest_f:.0f} g", f"目標 {cat['target_food_g']:.0f} g")
+    col3.metric("最近飲水量", f"{latest_water:.0f} ml", f"目標 {cat['target_water_ml']} ml")
     col4.metric("累積照護次數", f"{len(df)} 次", "持續追蹤中")
 
     st.divider()
