@@ -17,11 +17,11 @@ load_dotenv()
 
 app = FastAPI(title="RenalCare AI LINE Bot")
 
-LINE_CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET", "")
-LINE_CHANNEL_ACCESS_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
+LINE_CHANNEL_SECRET = os.getenv("0a16e165d2dfdeaa5200ce86a035f4b9", "")
+LINE_CHANNEL_ACCESS_TOKEN = os.getenv("hNaIZGLQxL0PRlpEzb6HPDt00cB3srJZ0xrfKgCzjK6bD1DjIdzAgvgWj5j0G9wnZZJtkkyDGP678UaLpF4Jjz66I/oDuZFKasZEZ0xrOND3Ujiz6E0fNyeFy0MMM3NNUTO3AUOdP8r5pReymAAKUgdB04t89/1O/w1cDnyilFU=", "")
 
-handler = WebhookHandler(0a16e165d2dfdeaa5200ce86a035f4b9)
-configuration = Configuration(access_token=hNaIZGLQxL0PRlpEzb6HPDt00cB3srJZ0xrfKgCzjK6bD1DjIdzAgvgWj5j0G9wnZZJtkkyDGP678UaLpF4Jjz66I/oDuZFKasZEZ0xrOND3Ujiz6E0fNyeFy0MMM3NNUTO3AUOdP8r5pReymAAKUgdB04t89/1O/w1cDnyilFU=)
+handler = WebhookHandler(LINE_CHANNEL_SECRET)
+configuration = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
 
 CAT_ID = 1  # 預設對應 Supabase 中 id=1 的毛孩
 
