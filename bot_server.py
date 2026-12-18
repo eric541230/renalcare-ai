@@ -9,6 +9,7 @@ from linebot.v3.messaging import (
     MessagingApi,
     MessagingApiBlob,
     ReplyMessageRequest,
+    PushMessageRequest,
     TextMessage,
     FlexMessage,
     FlexContainer,
@@ -59,6 +60,48 @@ def build_dashboard_button(url: str) -> FlexMessage:
         alt_text="開啟 RenalCare AI 照護儀表板",
         contents=FlexContainer.from_dict(bubble),
     )
+
+
+def notify_owner_on_anomaly(
+    line_bot_api: MessagingApi,
+    cat: dict,
+    recorder_role: str,
+    recorder_name: str,
+    result: dict,
+    source_label: str,
+    raw_preview: str = "",
+) -> None:
+    """異常才推播：當保母回報觸發異常／紅旗時，主動推播通知已綁定的主人"""
+    owner_line_id = cat.get("owner_line_id")
+    if recorder_role != "sitter" or not owner_line_id:
+        return
+    if not result.get("should_notify_owner"):
+        return
+
+    cat_name = cat.get("name", "毛孩")
+    alert_summary = result.get("alert_summary") or "偵測到需留意的照護異常"
+
+    lines = [
+        f"🔔 【RenalCare 異常推播警報】",
+        f"🐾 對象：{cat_name}",
+        f"👤 回報者：{recorder_name}（代顧保母）",
+        f"📌 來源：{source_label}",
+        f"⚠️ 異常重點：{alert_summary}",
+    ]
+    if raw_preview:
+        lines.append(f"💬 原始回報：{raw_preview[:100]}")
+    lines.append("建議立即查看儀表板或聯繫保母確認毛孩狀況。")
+
+    push_messages = [TextMessage(text="\n".join(lines))]
+    if DASHBOARD_URL.startswith("https://"):
+        push_messages.append(build_dashboard_button(DASHBOARD_URL))
+
+    try:
+        line_bot_api.push_message_with_http_info(
+            PushMessageRequest(to=owner_line_id, messages=push_messages)
+        )
+    except Exception as e:
+        print(f"[Owner Push Notify Error] {e}")
 
 
 def get_user_context(line_bot_api: MessagingApi, user_id: str | None) -> tuple[str, str, dict]:
@@ -129,7 +172,7 @@ def handle_text_message(event: MessageEvent):
                 supabase.table("cats").update({"owner_line_id": user_id}).eq("id", CAT_ID).execute()
                 reply_text = (
                     f"✅ 綁定成功！已將您的帳號（{recorder_name}）設為「{cat_name}」的主人。\n"
-                    f"之後其他 LINE 帳號傳來的回報，系統都會自動辨識為【代顧保母】喔！"
+                    f"之後其他 LINE 帳號傳來的回報會自動辨識為【代顧保母】，且發生異常時系統會即時推播通知您！"
                 )
             else:
                 reply_text = "⚠️ 請在與機器人的「一對一聊天室」傳送「綁定主人」喔！"
@@ -142,10 +185,10 @@ def handle_text_message(event: MessageEvent):
             )
             return
 
-        # 若尚未綁定主人，保留「保母：」前綴相容寫法
-        if not cat.get("owner_line_id") and (user_text.startswith("保母：") or user_text.startswith("保母:")):
+        # 保留「保母：」前綴測試支援（即使尚未綁定或想手動模擬保母視角也可使用）
+        if user_text.startswith("保母：") or user_text.startswith("保母:"):
             recorder_role = "sitter"
-            recorder_name = "代顧保母"
+            recorder_name = f"{recorder_name}(模擬保母)" if user_id == cat.get("owner_line_id") else recorder_name
             user_text = user_text[3:].strip()
 
         try:
@@ -156,6 +199,16 @@ def handle_text_message(event: MessageEvent):
                 recorder_role=recorder_role,
             )
             reply_text = result["reply_text"]
+            # 若為保母回報且觸發異常，同步推播給主人
+            notify_owner_on_anomaly(
+                line_bot_api=line_bot_api,
+                cat=cat,
+                recorder_role=recorder_role,
+                recorder_name=recorder_name,
+                result=result,
+                source_label="文字照護回報",
+                raw_preview=user_text,
+            )
         except Exception as e:
             print(f"[Text Handler Error] {e}")
             reply_text = "🐾 收到您的訊息！目前 AI 雲端伺服器暫時尖峰忙碌，請稍候 10 秒再試一次。"
@@ -179,10 +232,9 @@ def handle_line_image(event: MessageEvent):
     with ApiClient(configuration) as api_client:
         line_bot_api = MessagingApi(api_client)
         line_bot_blob_api = MessagingApiBlob(api_client)
-        recorder_role, recorder_name, _ = get_user_context(line_bot_api, user_id)
+        recorder_role, recorder_name, cat = get_user_context(line_bot_api, user_id)
 
         try:
-            # 從 LINE 伺服器下載使用者上傳的圖片位元組
             image_bytes = bytes(line_bot_blob_api.get_message_content(event.message.id))
             result = handle_image_message(
                 cat_id=CAT_ID,
@@ -191,6 +243,22 @@ def handle_line_image(event: MessageEvent):
                 recorder_role=recorder_role,
             )
             reply_text = result["reply_text"]
+
+            img_label_map = {
+                "blood_test": "全套血檢報告拍照",
+                "cat_gum_check": "牙齦健康拍照",
+                "cat_body_check": "體態 BCS 拍照",
+                "pet_food_label": "罐頭成分掃雷",
+                "other": "一般照片",
+            }
+            notify_owner_on_anomaly(
+                line_bot_api=line_bot_api,
+                cat=cat,
+                recorder_role=recorder_role,
+                recorder_name=recorder_name,
+                result=result,
+                source_label=img_label_map.get(result.get("image_type", "other"), "照片回報"),
+            )
         except Exception as e:
             print(f"[Image Handler Error] {e}")
             reply_text = "📷 圖片收到囉！但目前 AI 影像辨識伺服器暫時忙碌，請確認照片文字清晰，稍候幾秒再重傳一次試試看。"
