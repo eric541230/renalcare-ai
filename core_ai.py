@@ -1,6 +1,8 @@
 import os
+import re
 import json
-from typing import Optional
+from datetime import datetime, timezone, timedelta
+from typing import Optional, Literal
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -297,6 +299,141 @@ def generate_sitter_sop(cat_id: int) -> str:
 """
     return call_gemini(contents=prompt).text.strip()
 
+class UnifiedImageAnalysis(BaseModel):
+    image_type: Literal["blood_test", "pet_food_label", "other"] = Field(
+        description="圖片類型：血檢報告選 blood_test；貓罐頭/飼料營養標示或成分表選 pet_food_label；其餘皆選 other。"
+    )
+    # 血檢報告欄位（僅 blood_test 時填寫）
+    test_date: Optional[str] = Field(default=None, description="檢驗日期，格式 YYYY-MM-DD；若圖片未標示填 null")
+    bun: Optional[float] = Field(default=None, description="BUN / UREA 血中尿素氮數值（mg/dL）")
+    crea: Optional[float] = Field(default=None, description="CREA / Creatinine 肌酸酐數值（mg/dL）")
+    sdma: Optional[float] = Field(default=None, description="SDMA 數值（ug/dL）")
+    phosphorus: Optional[float] = Field(default=None, description="PHOS / Phosphorus 血磷數值（mg/dL）")
+    # 罐頭掃雷欄位（僅 pet_food_label 時填寫）
+    product_name: Optional[str] = Field(default=None, description="辨識到的品牌或罐頭名稱")
+    dry_matter_phosphorus_pct: Optional[float] = Field(default=None, description="換算後的乾物磷百分比（%），無法計算填 null")
+    phosphorus_mg_per_100kcal: Optional[float] = Field(default=None, description="每 100 大卡磷含量（mg/100kcal），無法計算填 null")
+    suitability_level: Optional[Literal["適合", "需留意", "不建議", "標示不足"]] = Field(
+        default=None, description="對目前腎貓分級的適宜度評估"
+    )
+    reply_text: str = Field(
+        description="直接回覆給飼主或保母的繁體中文分析結果，條理清楚、口吻溫暖實用（150～280字）。"
+    )
+
+
+def _detect_image_mime(image_bytes: bytes) -> str:
+    if image_bytes.startswith(b"\x89PNG"):
+        return "image/png"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+# === 5. 多模態圖片自動分流：血檢 OCR 建檔 ＋ 罐頭低磷掃雷 ===
+def handle_image_message(
+    cat_id: int,
+    image_bytes: bytes,
+    recorder_name: str = "飼主",
+    recorder_role: str = "owner",
+) -> dict:
+    cat = supabase.table("cats").select("*").eq("id", cat_id).single().execute().data
+    try:
+        prev_labs = (
+            supabase.table("medical_records")
+            .select("test_date, bun, crea, sdma, phosphorus")
+            .eq("cat_id", cat_id)
+            .order("test_date", desc=True)
+            .limit(2)
+            .execute()
+            .data
+        )
+    except Exception:
+        prev_labs = []
+
+    today_tw = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    mime_type = _detect_image_mime(image_bytes)
+    image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+
+    vision_prompt = f"""
+你是「RenalCare AI」高齡腎貓照護視覺助理。請先判斷這張圖片的類型，再依據對應規則輸出 JSON 與繁體中文回覆：
+
+【參考準則】
+{CLINICAL_GUIDELINES}
+
+【毛孩檔案】
+- 名字：{cat.get('name', '毛孩')}（{cat.get('age_years', '?')}歲，{cat.get('ckd_stage', 'CKD')}）
+- 今日日期（台灣）：{today_tw}
+- 歷史最新血檢紀錄（供對比）：{json.dumps(prev_labs, ensure_ascii=False) if prev_labs else "尚無紀錄"}
+
+【分流處理規則】
+1. 若為血檢報告（blood_test）：
+   - 精準提取 test_date（YYYY-MM-DD）、BUN、CREA、SDMA、Phosphorus（PHOS/P）。若報告使用 mmol/L 或 umol/L，請換算為台灣常用單位 mg/dL 並於回覆中說明。
+   - 在 reply_text 中清楚列出本次抓到的指標，並與上方「歷史最新血檢紀錄」白話對比變化趨勢（嚴禁自行下診斷或建議改藥）。
+2. 若為貓罐頭／飼料營養標示（pet_food_label）：
+   - 讀取水分（Moisture %）、磷（Phosphorus % 或 mg）與熱量（kcal/100g）。
+   - 計算乾物磷比 = 磷(%) / (100 - 水分(%)) * 100；若有熱量再換算 mg/100kcal（一般腎貓理想約 < 250 mg/100kcal 或乾物磷 < 0.6%～0.8%，依分級調整）。
+   - 在 reply_text 開頭明確給出燈號（🟢 適合 / 🟡 需留意 / 🔴 不建議 / ⚪ 標示不足），並附上簡單換算說明。若包裝上「完全沒有標示磷含量」，務必誠實告知「標示不足」，不可憑空猜測。
+3. 若為其他照片（other）：
+   - 親切簡短回應圖片內容，並提醒只要直接拍「血檢報告」或「罐頭背面營養標示」傳上來，就能自動建檔或幫算低磷指數。
+"""
+
+    res = call_gemini(
+        contents=[vision_prompt, image_part],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=UnifiedImageAnalysis,
+            temperature=0.2,
+        ),
+    )
+    parsed = UnifiedImageAnalysis.model_validate_json(res.text)
+
+    saved_lab = False
+    lab_alerts = []
+
+    # 若辨識為血檢報告且至少有提取到 1 項有效數值，自動寫入 medical_records
+    if parsed.image_type == "blood_test" and any(
+        v is not None for v in (parsed.bun, parsed.crea, parsed.sdma, parsed.phosphorus)
+    ):
+        valid_date = (
+            parsed.test_date
+            if (parsed.test_date and re.match(r"^\d{4}-\d{2}-\d{2}$", parsed.test_date))
+            else today_tw
+        )
+        supabase.table("medical_records").insert({
+            "cat_id": cat_id,
+            "test_date": valid_date,
+            "bun": parsed.bun,
+            "crea": parsed.crea,
+            "sdma": parsed.sdma,
+            "phosphorus": parsed.phosphorus,
+        }).execute()
+        saved_lab = True
+
+        # 血檢確定性安全提醒（Python 邏輯硬性檢查）
+        if parsed.phosphorus is not None and parsed.phosphorus >= 4.6:
+            lab_alerts.append(f"血磷 {parsed.phosphorus} mg/dL（高於 Stage 2 控制目標 4.6 mg/dL）")
+        if parsed.crea is not None and parsed.crea >= 2.9:
+            lab_alerts.append(f"肌酸酐 CREA {parsed.crea} mg/dL（已達 IRIS Stage 3 以上區間）")
+        if parsed.sdma is not None and parsed.sdma >= 26:
+            lab_alerts.append(f"SDMA {parsed.sdma} ug/dL（顯著偏高）")
+
+    final_reply = parsed.reply_text.strip()
+    if saved_lab:
+        final_reply = f"🩸 已自動辨識並同步建檔至「{cat.get('name', '毛孩')}」的雲端血檢紀錄！\n\n{final_reply}"
+    if lab_alerts:
+        alert_banner = (
+            "⚠️ 【血檢指標提醒】偵測到需與獸醫確認之數值："
+            + "；".join(lab_alerts)
+            + "。建議攜帶報告與主治醫師討論後續飲食或降磷照護計畫。"
+        )
+        final_reply = f"{alert_banner}\n\n{final_reply}"
+
+    return {
+        "image_type": parsed.image_type,
+        "saved_lab": saved_lab,
+        "extracted": parsed.model_dump(),
+        "reply_text": final_reply,
+    }
 
 if __name__ == "__main__":
     print("=== 測試 1：飼主焦慮訊息 ＋ 紅旗檢查 ===")
