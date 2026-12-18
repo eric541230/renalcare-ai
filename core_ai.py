@@ -371,11 +371,12 @@ def generate_sitter_sop(cat_id: int) -> str:
     cat = supabase.table("cats").select("*").eq("id", cat_id).single().execute().data
     prompt = f"""
 請為臨時協助照顧高齡腎貓「{cat['name']}」({cat['age_years']}歲, {cat['ckd_stage']}) 的到府保母，生成一份簡明易懂的【低壓力代顧 SOP 清單】（Markdown 格式）：
-- 每日目標：食量 {cat['target_food_g']}g、水分 {cat['target_water_ml']}ml
-- 包含：餵食與補水技巧、低壓力互動原則、以及必須立刻拍照或文字回報的紅旗狀況（含拒食、嘔吐、牙齦蒼白或異常排尿）。
+- 每日目標：食量 {cat['target_food_g']}g、飲水 {cat['target_water_ml']}ml
+- 共病與照護備註：{cat.get('notes') or '無'}
+- 獸醫最新診後醫囑與營養計畫：{cat.get('vet_care_plan') or '依一般腎貓低壓力原則照護'}
+- 包含：嚴格遵照上方獸醫營養計畫的餵食與補水技巧、低壓力互動原則、以及必須立刻拍照或文字回報的紅旗狀況（含拒食、嘔吐、牙齦蒼白或異常排尿）。
 """
     return call_gemini(contents=prompt).text.strip()
-
 
 def _detect_image_mime(image_bytes: bytes) -> str:
     if image_bytes.startswith(b"\x89PNG"):
@@ -418,8 +419,10 @@ def handle_image_message(
 
 【毛孩檔案】
 - 名字：{cat.get('name', '毛孩')}（{cat.get('age_years', '?')}歲，{cat.get('ckd_stage', 'CKD')}）
-- 今日日期（台灣）：{today_tw}
-- 歷史血檢紀錄（供跨系統對比）：{json.dumps(prev_labs, ensure_ascii=False) if prev_labs else "尚無紀錄"}
+- 基準體重：{cat.get('baseline_weight_kg')} kg｜每日目標：食量 {cat.get('target_food_g')}g、飲水 {cat.get('target_water_ml')}ml
+- 共病與照護備註：{cat.get('notes') or '無'}
+- 獸醫診後醫囑與營養計畫：{cat.get('vet_care_plan') or '尚無特定醫囑'}
+- 已累積照護紀錄：{total_logs} 筆
 
 【五類圖片自動分流規則】
 1. 血檢／尿檢報告（blood_test）— 不限腎臟單，支援血球 CBC、生化、fSAA 發炎、離子、尿檢：
@@ -429,6 +432,7 @@ def handle_image_message(
 2. 貓罐頭／飼料營養標示（pet_food_label）：
    - 讀取水分（%）、磷（% 或 mg）與熱量（kcal/100g），計算乾物磷比 = 磷(%) / (100 - 水分(%)) * 100 與 mg/100kcal。
    - 開頭標示燈號（🟢 適合 / 🟡 需留意 / 🔴 不建議 / ⚪ 標示不足）。未標示磷含量時務必誠實回答「標示不足」，不可猜測。
+   - 若為一般商業主食罐，簡要提醒「低磷僅為指標之一，臨床腎臟處方飲食同時兼顧蛋白質消化率、EPA/DHA 與營養完整性，建議與主治獸醫確認是否適合搭配乾濕混餵」。
 3. 貓咪牙齦與口腔照片（cat_gum_check）：
    - 觀察牙齦黏膜色澤（健康粉紅 vs. 蒼白發白提示貧血風險 vs. 泛黃提示黃疸風險）與牙齦邊緣有無紅腫潰瘍（尿毒性口炎風險）。
    - 必須在回覆提醒：「手機白平衡與室內黃光可能影響色澤判讀，建議於自然白光下拍攝；本結果僅供居家輔助篩檢，不能取代血檢 HCT 或獸醫觸診。」

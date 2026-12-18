@@ -73,7 +73,6 @@ with st.sidebar:
         cat_map = {c["id"]: c for c in cats}
         cat_ids = list(cat_map.keys())
 
-        # 預設選取順序：網址指定 > 資料庫啟用中 (is_active) > 第一隻
         default_cat_id = next((c["id"] for c in cats if c.get("is_active")), cat_ids[0])
         if url_cat_id in cat_map:
             default_cat_id = url_cat_id
@@ -89,7 +88,6 @@ with st.sidebar:
         )
         selected_cat = cat_map[selected_cat_id]
 
-        # 一鍵同步為 LINE 預設紀錄對象
         if not selected_cat.get("is_active"):
             if st.button("📌 設為 LINE 預設紀錄對象", use_container_width=True):
                 supabase.table("cats").update({"is_active": False}).neq("id", 0).execute()
@@ -101,7 +99,7 @@ with st.sidebar:
 
     st.divider()
 
-    role_options = ["飼主端（完整趨勢與共病）", "合作醫院端（30秒 SOAP）", "代顧保母端（低壓力 SOP）"]
+    role_options = ["飼主端（完整趨勢與營養）", "合作醫院端（30秒 SOAP 與醫囑）", "代顧保母端（低壓力 SOP）"]
     role_default_idx = 0
     if url_role == "vet":
         role_default_idx = 1
@@ -133,7 +131,6 @@ with st.sidebar:
                 if not new_name.strip():
                     st.error("請輸入毛孩姓名！")
                 else:
-                    # 自動繼承既有已綁定的 owner_line_id，避免新增貓咪後主人被誤判為保母
                     existing_owner = next((c.get("owner_line_id") for c in cats if c.get("owner_line_id")), None)
                     if set_active_now:
                         supabase.table("cats").update({"is_active": False}).neq("id", 0).execute()
@@ -216,14 +213,12 @@ labs_raw = (
 
 guardrail = check_red_flags(cat_id, cat_data=selected_cat, recent_logs_data=logs_raw)
 
-# 轉為 DataFrame 並安全處理時間與 NaN
 logs_df = pd.DataFrame(logs_raw)
 if not logs_df.empty:
     logs_df["timestamp"] = pd.to_datetime(logs_df["timestamp"], utc=True, errors="coerce").dt.tz_convert("Asia/Taipei")
     for col in ("food_g", "water_ml", "weight_kg"):
         logs_df[col] = pd.to_numeric(logs_df[col], errors="coerce")
 
-# 展開血檢含 extra_metrics（貧血 HCT/HGB、發炎 WBC/fSAA、血鉀 K+、肝指數 ALT）
 lab_rows = []
 for row in labs_raw:
     extra = parse_extra_metrics(row.get("extra_metrics"))
@@ -246,17 +241,25 @@ if not labs_df.empty:
     for col in labs_df.columns[2:]:
         labs_df[col] = pd.to_numeric(labs_df[col], errors="coerce")
 
+valid_weights = logs_df["weight_kg"].dropna() if not logs_df.empty else pd.Series(dtype=float)
+latest_w = float(valid_weights.iloc[0]) if not valid_weights.empty else None
+base_w = float(selected_cat.get("baseline_weight_kg") or 4.0)
+calc_weight = latest_w if latest_w is not None else base_w
+vet_care_plan = (selected_cat.get("vet_care_plan") or "").strip()
+
 # === 頁面頂部摘要與安全護欄 ===
 st.title(f"🐾 {selected_cat['name']}｜跨系統照護儀表板")
-meta_line = (
+st.markdown(
     f"**年齡**：{selected_cat.get('age_years', '?')} 歲 ｜ "
     f"**分級**：{selected_cat.get('ckd_stage', 'CKD')} ｜ "
-    f"**基準體重**：{selected_cat.get('baseline_weight_kg', '-')} kg ｜ "
+    f"**基準體重**：{base_w:.2f} kg ｜ "
     f"**每日目標**：食量 {selected_cat.get('target_food_g', '-')}g / 飲水 {selected_cat.get('target_water_ml', '-')}ml"
 )
-st.markdown(meta_line)
+
+if vet_care_plan:
+    st.info(f"🏥 **主治獸醫最新診後醫囑與營養計畫**：\n\n{vet_care_plan}")
 if selected_cat.get("notes"):
-    st.info(f"📝 **共病／照護備註**：{selected_cat['notes']}")
+    st.caption(f"📝 共病／照護備註：{selected_cat['notes']}")
 
 if guardrail["is_red_flag"]:
     st.error(guardrail["mandatory_warning"])
@@ -264,23 +267,103 @@ else:
     st.success("✅ 目前確定性安全護欄狀態正常（未觸發體重驟降或連續拒食紅旗）")
 
 # ==============================================================================
-# 視角 1：飼主端（完整趨勢、共病血檢視覺化、網頁快速紀錄）
+# 視角 1：飼主端（完整趨勢、共病血檢、乾濕混餵精準營養試算、快速紀錄）
 # ==============================================================================
 if view_role == role_options[0]:
-    # 頂部 KPI 卡片（完整處理 NaN）
-    valid_weights = logs_df["weight_kg"].dropna() if not logs_df.empty else pd.Series(dtype=float)
     valid_foods = logs_df["food_g"].dropna().head(7) if not logs_df.empty else pd.Series(dtype=float)
     valid_waters = logs_df["water_ml"].dropna().head(7) if not logs_df.empty else pd.Series(dtype=float)
-
-    latest_w = valid_weights.iloc[0] if not valid_weights.empty else None
-    base_w = selected_cat.get("baseline_weight_kg")
-    w_delta = f"{(latest_w - base_w) / base_w * 100:+.1f}% vs 基準" if (latest_w is not None and base_w) else None
+    w_delta = f"{(latest_w - base_w) / base_w * 100:+.1f}% vs 基準" if latest_w is not None else None
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("⚖️ 最新體重", f"{latest_w:.2f} kg" if latest_w is not None else "尚無紀錄", w_delta)
     c2.metric("🥣 近 7 筆平均食量", f"{valid_foods.mean():.0f} g" if not valid_foods.empty else "尚無紀錄")
     c3.metric("💧 近 7 筆平均飲水", f"{valid_waters.mean():.0f} ml" if not valid_waters.empty else "尚無紀錄")
     c4.metric("📋 累積照護紀錄", f"{len(logs_raw)} 次")
+
+    st.divider()
+
+    # --- 精準營養：乾濕混餵（Mixed Feeding）熱量與補水試算器 ---
+    st.subheader("🥣 精準營養：乾濕混餵（Mixed Feeding）熱量與補水試算器")
+    st.caption("依據 2026 iCatCare 腎貓營養照護原則，以「乾糧穩熱量 × 濕糧補水分與適口性」即時試算每日份量（僅供居家規劃，處方調整請與獸醫確認）。")
+
+    n_col1, n_col2 = st.columns([1.15, 1])
+    with n_col1:
+        factor_map = {
+            "高齡室內／偏靜（1.0 × RER）": 1.0,
+            "一般成貓維持（1.2 × RER）": 1.2,
+            "偏瘦／肌少症增重支持（1.3 × RER）": 1.3,
+            "過重／減重控制（0.8 × RER）": 0.8,
+        }
+        sel_factor_label = st.selectbox(
+            "體態與活動係數（MER）",
+            list(factor_map.keys()),
+            index=1,
+            key=f"mer_factor_{cat_id}",
+        )
+        mer_factor = factor_map[sel_factor_label]
+
+        wet_pouches = st.slider(
+            "每日搭配腎臟處方濕糧餐包數（每包約 85g / 含水 80%）",
+            min_value=0.0,
+            max_value=3.0,
+            value=1.5,
+            step=0.5,
+            key=f"wet_pouches_{cat_id}",
+        )
+        dry_style = st.radio(
+            "搭配乾糧熱量密度參考",
+            ["標準腎臟處方乾糧（約 395 kcal/100g）", "高熱量夾心／挑嘴型乾糧（約 410 kcal/100g）"],
+            horizontal=True,
+            key=f"dry_style_{cat_id}",
+        )
+        dry_kcal_per_100g = 410.0 if "410" in dry_style else 395.0
+        wet_kcal_per_pouch = 75.0  # 85g 腎臟濕糧餐包典型參考熱量
+
+        # RER / MER 與水分換算
+        rer_kcal = 70.0 * (calc_weight ** 0.75)
+        mer_kcal = rer_kcal * mer_factor
+        wet_g = wet_pouches * 85.0
+        wet_kcal = wet_pouches * wet_kcal_per_pouch
+        wet_water_ml = wet_g * 0.80
+
+        remaining_kcal = max(0.0, mer_kcal - wet_kcal)
+        dry_g = remaining_kcal / (dry_kcal_per_100g / 100.0)
+        total_food_g = int(round(wet_g + dry_g))
+
+        daily_water_target_ml = int(round(calc_weight * 50.0))  # 40-60 ml/kg 中位數
+        extra_water_needed_ml = max(0, int(round(daily_water_target_ml - wet_water_ml)))
+        water_covered_pct = min(100.0, (wet_water_ml / daily_water_target_ml * 100.0) if daily_water_target_ml else 0.0)
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("🔥 每日目標熱量", f"{mer_kcal:.0f} kcal", f"依 {calc_weight:.2f}kg 計算")
+        m2.metric("🍲 建議混餵份量", f"濕 {wet_g:.0f}g + 乾 {dry_g:.0f}g", f"總計約 {total_food_g}g")
+        m3.metric(
+            "💧 濕糧隱形補水",
+            f"{wet_water_ml:.0f} ml",
+            f"已達標 {water_covered_pct:.0f}%，額外僅需喝 {extra_water_needed_ml} ml",
+        )
+
+        if st.button("💾 套用此乾濕混餵方案至每日目標", key=f"apply_mix_{cat_id}"):
+            supabase.table("cats").update({
+                "target_food_g": total_food_g,
+                "target_water_ml": daily_water_target_ml,
+            }).eq("id", cat_id).execute()
+            st.success(f"已更新「{selected_cat['name']}」每日目標為：總食量 {total_food_g}g、總水分 {daily_water_target_ml}ml！")
+            st.rerun()
+
+    with n_col2:
+        fig_hyd = go.Figure(data=[
+            go.Bar(name="濕糧自帶隱形水分 (ml)", x=["每日水分組成"], y=[round(wet_water_ml)], marker_color="#2E7D32"),
+            go.Bar(name="需額外主動飲水 (ml)", x=["每日水分組成"], y=[extra_water_needed_ml], marker_color="#90CAF9"),
+        ])
+        fig_hyd.update_layout(
+            barmode="stack",
+            title=f"每日水分目標拆解（總目標 {daily_water_target_ml} ml）",
+            height=300,
+            margin=dict(l=20, r=20, t=45, b=20),
+            legend=dict(orientation="h", yanchor="bottom", y=-0.25),
+        )
+        st.plotly_chart(fig_hyd, use_container_width=True)
 
     st.divider()
 
@@ -296,14 +379,13 @@ if view_role == role_options[0]:
             w_df = chart_df.dropna(subset=["weight_kg"])
             if not w_df.empty:
                 fig_w = px.line(w_df, x="timestamp", y="weight_kg", markers=True, title="體重變化（含 5% 紅旗警戒線）")
-                if base_w:
-                    fig_w.add_hline(y=base_w, line_dash="dot", annotation_text=f"基準 {base_w}kg")
-                    fig_w.add_hline(
-                        y=round(base_w * 0.95, 2),
-                        line_dash="dash",
-                        line_color="red",
-                        annotation_text=f"5% 紅旗 ({base_w * 0.95:.2f}kg)",
-                    )
+                fig_w.add_hline(y=base_w, line_dash="dot", annotation_text=f"基準 {base_w:.2f}kg")
+                fig_w.add_hline(
+                    y=round(base_w * 0.95, 2),
+                    line_dash="dash",
+                    line_color="red",
+                    annotation_text=f"5% 紅旗 ({base_w * 0.95:.2f}kg)",
+                )
                 st.plotly_chart(fig_w, use_container_width=True)
             else:
                 st.info("目前尚未有體重數據可繪圖。")
@@ -321,7 +403,7 @@ if view_role == role_options[0]:
 
     st.divider()
 
-    # 跨系統全套血檢與共病指標（腎臟＋貧血＋發炎＋血鉀）
+    # 跨系統全套血檢與共病指標
     st.subheader("🩸 全套血檢與共病指標追蹤（腎臟・貧血・發炎・電解質）")
     if labs_df.empty:
         st.info("尚無血檢紀錄。直接用 LINE 拍下動物醫院血檢單傳給機器人，就會自動 OCR 建檔並顯示在這裡！")
@@ -381,7 +463,6 @@ if view_role == role_options[0]:
             if out.get("logged"):
                 st.rerun()
 
-    # 最近照護明細（含牙齦／體態影像觀察筆記）
     st.subheader("🗂️ 最近照護紀錄明細（含牙齦與體態觀察）")
     if not logs_df.empty:
         disp = logs_df[["timestamp", "recorder_name", "recorder_role", "food_g", "water_ml", "weight_kg", "mood_note"]].copy()
@@ -390,7 +471,7 @@ if view_role == role_options[0]:
         st.dataframe(disp.head(20), use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# 視角 2：合作醫院端（30 秒一頁式 SOAP ＋ 嚴格過濾飼主私人情緒）
+# 視角 2：合作醫院端（30 秒 SOAP ＋ 診後營養與照護醫囑一鍵同步）
 # ==============================================================================
 elif view_role == role_options[1]:
     st.subheader("🏥 合作醫院端：30 秒一頁式 SOAP 協同摘要")
@@ -407,6 +488,60 @@ elif view_role == role_options[1]:
             st.json(st.session_state[f"soap_{cat_id}"]["his_json"])
 
     st.divider()
+
+    # --- 獸醫診後醫囑與營養計畫交接（Vet -> Owner -> Sitter 閉環）---
+    st.subheader("📝 診後照護醫囑與營養計畫同步（Vet-to-Home Handoff）")
+    st.caption("醫師於此更新營養質地策略與居家追蹤醫囑，儲存後將即時同步至飼主儀表板、LINE AI 對話上下文與代顧保母 SOP。")
+
+    diet_strategies = [
+        "早期腎臟支持配方（適度控磷＋高適口性）",
+        "標準腎臟處方乾濕混餵（乾糧穩熱量＋濕糧餐包補水）",
+        "高香氣／高熱量雙質地輪替（針對挑食、食慾不振或 BCS 偏瘦）",
+        "溫熱泥狀處方濕糧（針對牙齦紅腫、口炎或口腔敏感）",
+        "客製化醫囑（詳見下方追蹤說明）",
+    ]
+
+    with st.form(f"vet_handoff_form_{cat_id}"):
+        v_col1, v_col2, v_col3 = st.columns([2, 1, 1])
+        sel_diet_strategy = v_col1.selectbox("建議營養質地與飲食策略", diet_strategies)
+        vet_target_food = v_col2.number_input(
+            "每日建議總食量（g）",
+            min_value=20,
+            max_value=500,
+            value=int(selected_cat.get("target_food_g") or 120),
+            step=5,
+        )
+        vet_target_water = v_col3.number_input(
+            "每日建議總水分（ml）",
+            min_value=30,
+            max_value=600,
+            value=int(selected_cat.get("target_water_ml") or 180),
+            step=10,
+        )
+        vet_followup_note = st.text_area(
+            "診後照護重點與下次建議回診時機",
+            value=vet_care_plan,
+            placeholder="例如：建議每日 1.5 包腎處方濕糧搭配 25g 乾糧；2 週後複查血磷與 HCT；若連續 24 小時拒食或牙齦偏白請提早聯繫醫院。",
+            height=95,
+        )
+        save_vet_plan = st.form_submit_button("🚀 同步醫囑至飼主與保母端", type="primary", use_container_width=True)
+
+        if save_vet_plan:
+            combined_plan = (
+                f"【營養策略】{sel_diet_strategy}（每日目標：食量 {vet_target_food}g／水分 {vet_target_water}ml）\n"
+                f"【醫師追蹤指示】{vet_followup_note.strip() or '依 2026 iCatCare 低壓力原則持續居家觀察，定期回診追蹤血檢。'}"
+            )
+            supabase.table("cats").update({
+                "target_food_g": int(vet_target_food),
+                "target_water_ml": int(vet_target_water),
+                "vet_care_plan": combined_plan,
+            }).eq("id", cat_id).execute()
+            # 清除舊 SOP 快取，讓保母端下次直接吃到最新醫囑
+            st.session_state.pop(f"sop_{cat_id}", None)
+            st.success(f"✅ 已將最新診後醫囑同步至「{selected_cat['name']}」的飼主看板、LINE Bot 與保母 SOP！")
+            st.rerun()
+
+    st.divider()
     st.subheader("🩸 歷史血檢數據總表")
     if not labs_df.empty:
         st.dataframe(labs_df, use_container_width=True, hide_index=True)
@@ -421,14 +556,14 @@ elif view_role == role_options[1]:
         st.dataframe(vet_df, use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# 視角 3：代顧保母端（低壓力 SOP ＋ 異常通報說明）
+# 視角 3：代顧保母端（低壓力 SOP ＋ 醫師醫囑同步）
 # ==============================================================================
 else:
-    st.subheader("🤝 代顧保母端：低壓力照護 SOP 與交接")
+    st.subheader("🤝 代顧保母端：低壓力照護 SOP 與醫囑交接")
     st.info("💡 使用提醒：請直接用您的 LINE 傳送飲食回報、牙齦或體態照片給官方帳號。正常吃喝會靜默建檔，若偵測到異常系統將自動推播通知主人。")
 
-    if st.button("📋 生成／重新整理最新代顧 SOP 清單", type="primary"):
-        with st.spinner("正在依據最新毛孩檔案生成低壓力代顧清單..."):
+    if st.button("📋 依最新醫囑生成代顧 SOP 清單", type="primary"):
+        with st.spinner("正在依據最新毛孩檔案與獸醫醫囑生成低壓力代顧清單..."):
             st.session_state[f"sop_{cat_id}"] = generate_sitter_sop(cat_id)
 
     if f"sop_{cat_id}" in st.session_state:
