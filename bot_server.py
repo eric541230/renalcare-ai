@@ -33,7 +33,7 @@ from linebot.v3.webhooks import (
     MessageEvent,
     TextMessageContent,
 )
-from core_ai import handle_image_message, handle_owner_message, supabase
+from core_ai import check_red_flags, handle_image_message, handle_owner_message, supabase
 
 load_dotenv()
 
@@ -688,6 +688,258 @@ def build_photo_guide_text() -> str:
 
 
 # === 資料庫與角色共用函式 ===
+def build_health_status_card(cat: dict) -> FlexMessage:
+    """🩺 確認貓咪現在身體狀況：即時彙整體重、飲食、血檢共病與安全護欄狀態"""
+    cat_id = cat["id"]
+    cat_name = cat.get("name") or "毛孩"
+    stage = cat.get("ckd_stage") or "CKD"
+    base_w = cat.get("baseline_weight_kg")
+
+    logs = (
+        supabase.table("daily_logs")
+        .select("timestamp, food_g, water_ml, weight_kg")
+        .eq("cat_id", cat_id)
+        .order("timestamp", desc=True)
+        .limit(10)
+        .execute()
+        .data
+        or []
+    )
+    labs = (
+        supabase.table("medical_records")
+        .select("test_date, bun, crea, sdma, phosphorus, extra_metrics")
+        .eq("cat_id", cat_id)
+        .order("test_date", desc=True)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    guardrail = check_red_flags(cat_id, cat_data=cat, recent_logs_data=logs)
+
+    latest_w = next((r["weight_kg"] for r in logs if r.get("weight_kg") is not None), None)
+    if latest_w is not None and base_w:
+        diff_pct = (latest_w - base_w) / base_w * 100
+        w_text = f"{latest_w:.2f} kg（較基準 {diff_pct:+.1f}%）"
+    elif latest_w is not None:
+        w_text = f"{latest_w:.2f} kg"
+    else:
+        w_text = f"尚無新紀錄（基準 {base_w or '-'} kg）"
+
+    foods = [r["food_g"] for r in logs if r.get("food_g") is not None][:7]
+    waters = [r["water_ml"] for r in logs if r.get("water_ml") is not None][:7]
+    avg_food = f"{sum(foods) / len(foods):.0f} g" if foods else "尚無紀錄"
+    avg_water = f"{sum(waters) / len(waters):.0f} ml" if waters else "尚無紀錄"
+
+    if labs:
+        lb = labs[0]
+        raw_extra = lb.get("extra_metrics")
+        if isinstance(raw_extra, str):
+            try:
+                extra = json.loads(raw_extra)
+            except Exception:
+                extra = {}
+        elif isinstance(raw_extra, dict):
+            extra = raw_extra
+        else:
+            extra = {}
+
+        parts = []
+        if lb.get("crea") is not None:
+            parts.append(f"CREA {lb['crea']}")
+        if lb.get("phosphorus") is not None:
+            parts.append(f"血磷 {lb['phosphorus']}")
+        if extra.get("hct_pct") is not None:
+            parts.append(f"HCT {extra['hct_pct']}%")
+        if extra.get("wbc_k_ul") is not None:
+            parts.append(f"WBC {extra['wbc_k_ul']}")
+        if extra.get("potassium_meq_l") is not None:
+            parts.append(f"血鉀 {extra['potassium_meq_l']}")
+        lab_text = f"{lb.get('test_date', '')}｜" + (" / ".join(parts) if parts else "已建檔")
+    else:
+        lab_text = "尚無血檢紀錄（可直接拍血檢單上傳）"
+
+    is_red = guardrail["is_red_flag"]
+    header_color = "#C62828" if is_red else "#2E7D32"
+    status_badge = "⚠️ 觸發安全護欄警示" if is_red else "✅ 目前狀態穩定（未觸發紅旗）"
+    status_detail = "；".join(guardrail["reasons"]) if is_red else "體重與近期攝食量皆維持在安全區間內。"
+
+    footer_btns = []
+    tel_uri = sanitize_tel_uri(cat.get("vet_phone"))
+    vet_name = (cat.get("vet_name") or "主治醫院").strip()
+    if is_red and tel_uri:
+        footer_btns.append({
+            "type": "button",
+            "style": "primary",
+            "color": "#C62828",
+            "height": "sm",
+            "action": {"type": "uri", "label": f"📞 立即致電 {vet_name}"[:40], "uri": tel_uri},
+        })
+    owner_url = get_cat_dashboard_url(cat_id, "owner")
+    if owner_url:
+        footer_btns.append({
+            "type": "button",
+            "style": "primary",
+            "color": "#2E7D32",
+            "height": "sm",
+            "action": {"type": "uri", "label": "📊 查看完整趨勢與共病圖表", "uri": owner_url},
+        })
+
+    bubble = {
+        "type": "bubble",
+        "header": {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": header_color,
+            "paddingAll": "14px",
+            "contents": [
+                {"type": "text", "text": "🩺 即時健康狀況快報", "color": "#FFFFFF", "size": "xs", "weight": "bold"},
+                {"type": "text", "text": f"🐾 {cat_name}（{stage}）", "color": "#FFFFFF", "size": "lg", "weight": "bold", "margin": "xs", "wrap": True},
+            ],
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "sm",
+            "paddingAll": "14px",
+            "contents": [
+                {"type": "text", "text": status_badge, "size": "sm", "weight": "bold", "color": header_color, "wrap": True},
+                {"type": "text", "text": status_detail, "size": "xs", "color": "#555555", "wrap": True},
+                {"type": "separator", "margin": "sm"},
+                {"type": "text", "text": f"⚖️ 最新體重：{w_text}", "size": "sm", "color": "#333333", "wrap": True},
+                {"type": "text", "text": f"🥣 近 7 筆均值：食量 {avg_food} ｜ 飲水 {avg_water}", "size": "sm", "color": "#333333", "wrap": True},
+                {"type": "text", "text": f"🎯 每日目標：食量 {cat.get('target_food_g') or '-'}g ｜ 飲水 {cat.get('target_water_ml') or '-'}ml", "size": "xs", "color": "#666666", "wrap": True},
+                {"type": "text", "text": f"🩸 最新血檢：{lab_text}", "size": "xs", "color": "#1565C0", "margin": "xs", "wrap": True},
+            ],
+        },
+    }
+    if footer_btns:
+        bubble["footer"] = {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "sm",
+            "paddingAll": "12px",
+            "contents": footer_btns,
+        }
+
+    return FlexMessage(alt_text=f"🩺 {cat_name} 即時健康快報：{status_badge}", contents=FlexContainer.from_dict(bubble))
+
+
+def build_settings_card(cat: dict, recorder_role: str) -> FlexMessage:
+    """⚙️ 個人與毛孩參數設定卡片"""
+    cat_id = cat["id"]
+    cat_name = cat.get("name") or "毛孩"
+    bound_status = "✅ 已綁定主人（您目前為主帳號）" if (cat.get("owner_line_id") and recorder_role == "owner") else (
+        "🤝 您目前為【代顧保母】身分" if cat.get("owner_line_id") else "⚪ 尚未綁定主人帳號"
+    )
+    owner_url = get_cat_dashboard_url(cat_id, "owner")
+
+    footer_btns = [
+        {"type": "button", "style": "primary", "color": "#2E7D32", "height": "sm", "action": {"type": "message", "label": "🐾 切換照護毛孩", "text": "毛孩列表"}},
+        {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "👤 綁定本帳號為主人", "text": "綁定主人"}},
+    ]
+    if owner_url:
+        footer_btns.append({
+            "type": "button",
+            "style": "primary",
+            "color": "#1565C0",
+            "height": "sm",
+            "action": {"type": "uri", "label": "✏️ 網頁修改體重／目標／醫院參數", "uri": owner_url},
+        })
+
+    bubble = {
+        "type": "bubble",
+        "header": {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#37474F",
+            "paddingAll": "14px",
+            "contents": [
+                {"type": "text", "text": "⚙️ 個人與毛孩參數設定", "color": "#CFD8DC", "size": "xs", "weight": "bold"},
+                {"type": "text", "text": f"目前對象：{cat_name}", "color": "#FFFFFF", "size": "lg", "weight": "bold", "margin": "xs"},
+            ],
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "xs",
+            "paddingAll": "14px",
+            "contents": [
+                {"type": "text", "text": bound_status, "size": "sm", "weight": "bold", "color": "#2E7D32", "wrap": True},
+                {"type": "text", "text": f"• 分級：{cat.get('ckd_stage') or '未設定'}｜基準體重：{cat.get('baseline_weight_kg') or '-'} kg", "size": "xs", "color": "#555555", "wrap": True},
+                {"type": "text", "text": f"• 每日目標：食量 {cat.get('target_food_g') or '-'}g / 飲水 {cat.get('target_water_ml') or '-'}ml", "size": "xs", "color": "#555555", "wrap": True},
+                {"type": "text", "text": f"• 主治醫院：{cat.get('vet_name') or '尚未設定'}", "size": "xs", "color": "#555555", "wrap": True},
+                {"type": "text", "text": "💡 若需新增毛孩或調整基準體重、乾濕混餵比例，請點下方按鈕開啟網頁側邊欄編輯。", "size": "xs", "color": "#777777", "margin": "sm", "wrap": True},
+            ],
+        },
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "paddingAll": "12px", "contents": footer_btns},
+    }
+    return FlexMessage(alt_text="⚙️ 個人與毛孩參數設定", contents=FlexContainer.from_dict(bubble))
+
+
+def build_contact_vet_card(cat: dict) -> FlexMessage:
+    """🏥 連絡動物醫院卡片（主治醫院直撥 ＋ 引導定位找附近醫院）"""
+    vet_name = (cat.get("vet_name") or "").strip()
+    vet_phone = (cat.get("vet_phone") or "").strip()
+    vet_addr = (cat.get("vet_address") or "").strip()
+    tel_uri = sanitize_tel_uri(vet_phone)
+
+    body_contents = []
+    footer_btns = []
+
+    if vet_name or tel_uri:
+        body_contents.append({"type": "text", "text": f"⭐ 主治醫院：{vet_name or '已設定聯絡電話'}", "size": "sm", "weight": "bold", "color": "#C62828", "wrap": True})
+        if vet_phone:
+            body_contents.append({"type": "text", "text": f"📞 電話：{vet_phone}", "size": "sm", "color": "#333333"})
+        if vet_addr:
+            body_contents.append({"type": "text", "text": f"📍 地址：{vet_addr}", "size": "xs", "color": "#666666", "wrap": True})
+        if tel_uri:
+            footer_btns.append({
+                "type": "button",
+                "style": "primary",
+                "color": "#C62828",
+                "height": "sm",
+                "action": {"type": "uri", "label": f"📞 一鍵撥打 {vet_name or '主治醫院'}"[:40], "uri": tel_uri},
+            })
+        if vet_name or vet_addr:
+            nav_url = f"https://www.google.com/maps/search/?api=1&query={quote((vet_name + ' ' + vet_addr).strip())}"
+            footer_btns.append({
+                "type": "button",
+                "style": "secondary",
+                "height": "sm",
+                "action": {"type": "uri", "label": "🗺️ 導航至主治醫院", "uri": nav_url},
+            })
+    else:
+        body_contents.append({"type": "text", "text": "尚未設定主治動物醫院（可至儀表板「合作醫院端」填入電話，日後即可一鍵直撥）。", "size": "xs", "color": "#666666", "wrap": True})
+
+    body_contents.append({
+        "type": "text",
+        "text": "👇 如需搜尋附近其他動物醫院或 24H 急診，請直接點擊下方「📍 找附近醫院」氣泡分享定位！",
+        "size": "xs",
+        "color": "#1565C0",
+        "margin": "md",
+        "wrap": True,
+    })
+
+    bubble = {
+        "type": "bubble",
+        "header": {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#C62828",
+            "paddingAll": "14px",
+            "contents": [
+                {"type": "text", "text": "🏥 緊急與常規醫療聯絡", "color": "#FFCDD2", "size": "xs", "weight": "bold"},
+                {"type": "text", "text": "連絡動物醫院", "color": "#FFFFFF", "size": "lg", "weight": "bold", "margin": "xs"},
+            ],
+        },
+        "body": {"type": "box", "layout": "vertical", "spacing": "xs", "paddingAll": "14px", "contents": body_contents},
+    }
+    if footer_btns:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "paddingAll": "12px", "contents": footer_btns}
+
+    return FlexMessage(alt_text="🏥 連絡動物醫院與定位搜尋", contents=FlexContainer.from_dict(bubble))
+
 def get_all_cats() -> list[dict]:
     res = supabase.table("cats").select("*").order("id", desc=False).execute()
     return res.data or []
@@ -903,10 +1155,19 @@ def handle_text_message(event: MessageEvent):
             reply_with_quick_reply(line_bot_api, event.reply_token, [build_care_plan_card(cat)])
             return
 
-        # 3. 附近醫院文字引導（提示點擊下方定位氣泡）
-        if user_text in ("附近醫院", "找醫院", "動物醫院", "附近動物醫院", "急診"):
-            msg = "📍 請直接點擊下方「📍 找附近醫院」氣泡傳送您目前的位置，系統會立即列出最近的動物醫院與一鍵撥號按鈕！"
-            reply_with_quick_reply(line_bot_api, event.reply_token, [TextMessage(text=msg)])
+       # 3. 連絡醫院（主治醫院直撥卡片 ＋ 引導點擊下方定位氣泡）
+        if user_text in ("連絡醫院", "聯絡醫院", "附近醫院", "找醫院", "動物醫院", "附近動物醫院", "急診"):
+            reply_with_quick_reply(line_bot_api, event.reply_token, [build_contact_vet_card(cat)])
+            return
+
+        # 3-1. 確認貓咪現在身體狀況（即時健康快報卡片）
+        if user_text in ("身體狀況", "貓咪狀況", "健康快報", "健康狀況", "確認身體狀況"):
+            reply_with_quick_reply(line_bot_api, event.reply_token, [build_health_status_card(cat)])
+            return
+
+        # 3-2. 設定個人參數
+        if user_text in ("個人設定", "設定", "參數設定", "設定個人參數"):
+            reply_with_quick_reply(line_bot_api, event.reply_token, [build_settings_card(cat, recorder_role)])
             return
 
         # 4. Demo 專用：現場測試「定時回診推播卡片」
