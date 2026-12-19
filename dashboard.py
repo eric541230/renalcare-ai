@@ -1,4 +1,6 @@
 import json
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import quote
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -30,6 +32,42 @@ def parse_extra_metrics(val) -> dict:
     return {}
 
 
+def parse_iso_date(val) -> date | None:
+    if not val:
+        return None
+    try:
+        return date.fromisoformat(str(val)[:10])
+    except Exception:
+        return None
+
+
+def build_google_calendar_url(cat: dict) -> str:
+    """免登入生成 Google 行事曆一鍵新增連結"""
+    f_date = parse_iso_date(cat.get("next_followup_date"))
+    if not f_date:
+        return ""
+    ymd = f_date.strftime("%Y%m%d")
+    title = f"🐾 {cat.get('name', '毛孩')} 腎臟回診追蹤（RenalCare AI）"
+    vet_name = (cat.get("vet_name") or "").strip()
+    vet_addr = (cat.get("vet_address") or "").strip()
+    vet_phone = (cat.get("vet_phone") or "").strip()
+    location = " ".join(x for x in (vet_name, vet_addr) if x)
+    details_lines = [
+        f"毛孩：{cat.get('name', '毛孩')}（{cat.get('ckd_stage', 'CKD')}）",
+        f"主治醫院：{vet_name or '未指定'} {('(' + vet_phone + ')') if vet_phone else ''}".strip(),
+        f"診後醫囑與複查重點：\n{(cat.get('vet_care_plan') or '攜帶 RenalCare AI 30 秒 SOAP 報告回診追蹤').strip()}",
+    ]
+    details = "\n".join(details_lines)
+    return (
+        "https://calendar.google.com/calendar/render?action=TEMPLATE"
+        f"&text={quote(title)}"
+        f"&dates={ymd}T100000/{ymd}T110000"
+        "&ctz=Asia/Taipei"
+        f"&details={quote(details)}"
+        f"&location={quote(location)}"
+    )
+
+
 def load_all_cats() -> list[dict]:
     res = supabase.table("cats").select("*").order("id", desc=False).execute()
     return res.data or []
@@ -53,7 +91,7 @@ def resolve_handoff_token(token: str) -> tuple[int | None, str | None]:
     return None, None
 
 
-# === 讀取網址參數（支援 LINE 按鈕帶入 ?cat_id= 或醫院/保母分享 ?token= / ?role=）===
+# === 讀取網址參數（支援 ?cat_id=&role= 或 ?token=）===
 qp = st.query_params
 token_cat_id, token_role = resolve_handoff_token(qp.get("token", ""))
 url_cat_id = token_cat_id or (int(qp["cat_id"]) if str(qp.get("cat_id", "")).isdigit() else None)
@@ -123,6 +161,8 @@ with st.sidebar:
             new_base_w = st.number_input("基準體重（kg）", min_value=1.0, max_value=15.0, value=4.0, step=0.05)
             new_food = st.number_input("每日目標食量（g）", min_value=20, max_value=500, value=120, step=5)
             new_water = st.number_input("每日目標飲水（ml）", min_value=30, max_value=600, value=180, step=10)
+            new_vet_name = st.text_input("主治動物醫院名稱（選填）", placeholder="例如：安心貓專科動物醫院")
+            new_vet_phone = st.text_input("主治醫院電話（選填）", placeholder="例如：02-2960-1234")
             new_notes = st.text_area("共病與照護備註", placeholder="例如：輕微貧血追蹤中、牙齦偶爾紅腫、只吃溫熱泥狀罐")
             set_active_now = st.checkbox("新增後立即設為 LINE 預設對象", value=True)
             submitted_add = st.form_submit_button("💾 建立毛孩檔案", use_container_width=True)
@@ -141,6 +181,8 @@ with st.sidebar:
                         "baseline_weight_kg": round(float(new_base_w), 2),
                         "target_food_g": int(new_food),
                         "target_water_ml": int(new_water),
+                        "vet_name": new_vet_name.strip(),
+                        "vet_phone": new_vet_phone.strip(),
                         "notes": new_notes.strip(),
                         "is_active": bool(set_active_now),
                         "owner_line_id": existing_owner,
@@ -169,6 +211,9 @@ with st.sidebar:
                 )
                 ed_food = st.number_input("每日目標食量（g）", min_value=20, max_value=500, value=int(selected_cat.get("target_food_g") or 120), step=5)
                 ed_water = st.number_input("每日目標飲水（ml）", min_value=30, max_value=600, value=int(selected_cat.get("target_water_ml") or 180), step=10)
+                ed_vet_name = st.text_input("主治動物醫院名稱", value=selected_cat.get("vet_name") or "")
+                ed_vet_phone = st.text_input("主治醫院電話", value=selected_cat.get("vet_phone") or "")
+                ed_vet_addr = st.text_input("主治醫院地址", value=selected_cat.get("vet_address") or "")
                 ed_notes = st.text_area("共病與照護備註", value=selected_cat.get("notes") or "")
                 submitted_edit = st.form_submit_button("✅ 儲存變更", use_container_width=True)
 
@@ -180,6 +225,9 @@ with st.sidebar:
                         "baseline_weight_kg": round(float(ed_base_w), 2),
                         "target_food_g": int(ed_food),
                         "target_water_ml": int(ed_water),
+                        "vet_name": ed_vet_name.strip(),
+                        "vet_phone": ed_vet_phone.strip(),
+                        "vet_address": ed_vet_addr.strip(),
                         "notes": ed_notes.strip(),
                     }).eq("id", selected_cat["id"]).execute()
                     st.success("已更新毛孩檔案！")
@@ -246,8 +294,11 @@ latest_w = float(valid_weights.iloc[0]) if not valid_weights.empty else None
 base_w = float(selected_cat.get("baseline_weight_kg") or 4.0)
 calc_weight = latest_w if latest_w is not None else base_w
 vet_care_plan = (selected_cat.get("vet_care_plan") or "").strip()
+followup_date = parse_iso_date(selected_cat.get("next_followup_date"))
+today_tw = datetime.now(timezone(timedelta(hours=8))).date()
+gcal_url = build_google_calendar_url(selected_cat)
 
-# === 頁面頂部摘要與安全護欄 ===
+# === 頁面頂部摘要、主治醫院、回診倒數與安全護欄 ===
 st.title(f"🐾 {selected_cat['name']}｜跨系統照護儀表板")
 st.markdown(
     f"**年齡**：{selected_cat.get('age_years', '?')} 歲 ｜ "
@@ -256,8 +307,31 @@ st.markdown(
     f"**每日目標**：食量 {selected_cat.get('target_food_g', '-')}g / 飲水 {selected_cat.get('target_water_ml', '-')}ml"
 )
 
+# 主治醫院與定時回診橫幅
+vet_name = (selected_cat.get("vet_name") or "").strip()
+vet_phone = (selected_cat.get("vet_phone") or "").strip()
+if vet_name or followup_date:
+    h_col1, h_col2 = st.columns([3, 1])
+    with h_col1:
+        info_parts = []
+        if vet_name:
+            info_parts.append(f"🏥 **主治動物醫院**：{vet_name}" + (f"（📞 {vet_phone}）" if vet_phone else ""))
+        if followup_date:
+            days_left = (followup_date - today_tw).days
+            if days_left > 0:
+                status_tag = f"還有 **{days_left} 天**"
+            elif days_left == 0:
+                status_tag = "**就是今天！**"
+            else:
+                status_tag = f"已逾期 **{abs(days_left)} 天**"
+            info_parts.append(f"📅 **下次建議回診日**：{followup_date.isoformat()}（{status_tag}）")
+        st.info(" ｜ ".join(info_parts))
+    with h_col2:
+        if gcal_url:
+            st.link_button("📅 加入 Google 行事曆", gcal_url, use_container_width=True)
+
 if vet_care_plan:
-    st.info(f"🏥 **主治獸醫最新診後醫囑與營養計畫**：\n\n{vet_care_plan}")
+    st.info(f"📋 **主治獸醫最新診後醫囑與營養計畫**：\n\n{vet_care_plan}")
 if selected_cat.get("notes"):
     st.caption(f"📝 共病／照護備註：{selected_cat['notes']}")
 
@@ -317,9 +391,8 @@ if view_role == role_options[0]:
             key=f"dry_style_{cat_id}",
         )
         dry_kcal_per_100g = 410.0 if "410" in dry_style else 395.0
-        wet_kcal_per_pouch = 75.0  # 85g 腎臟濕糧餐包典型參考熱量
+        wet_kcal_per_pouch = 75.0
 
-        # RER / MER 與水分換算
         rer_kcal = 70.0 * (calc_weight ** 0.75)
         mer_kcal = rer_kcal * mer_factor
         wet_g = wet_pouches * 85.0
@@ -330,7 +403,7 @@ if view_role == role_options[0]:
         dry_g = remaining_kcal / (dry_kcal_per_100g / 100.0)
         total_food_g = int(round(wet_g + dry_g))
 
-        daily_water_target_ml = int(round(calc_weight * 50.0))  # 40-60 ml/kg 中位數
+        daily_water_target_ml = int(round(calc_weight * 50.0))
         extra_water_needed_ml = max(0, int(round(daily_water_target_ml - wet_water_ml)))
         water_covered_pct = min(100.0, (wet_water_ml / daily_water_target_ml * 100.0) if daily_water_target_ml else 0.0)
 
@@ -471,7 +544,7 @@ if view_role == role_options[0]:
         st.dataframe(disp.head(20), use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# 視角 2：合作醫院端（30 秒 SOAP ＋ 診後營養與照護醫囑一鍵同步）
+# 視角 2：合作醫院端（30 秒 SOAP ＋ 診後醫囑、主治醫院電話與定時回診排程）
 # ==============================================================================
 elif view_role == role_options[1]:
     st.subheader("🏥 合作醫院端：30 秒一頁式 SOAP 協同摘要")
@@ -489,9 +562,9 @@ elif view_role == role_options[1]:
 
     st.divider()
 
-    # --- 獸醫診後醫囑與營養計畫交接（Vet -> Owner -> Sitter 閉環）---
-    st.subheader("📝 診後照護醫囑與營養計畫同步（Vet-to-Home Handoff）")
-    st.caption("醫師於此更新營養質地策略與居家追蹤醫囑，儲存後將即時同步至飼主儀表板、LINE AI 對話上下文與代顧保母 SOP。")
+    # --- 獸醫診後醫囑、主治醫院聯絡資訊與定時回診排程 ---
+    st.subheader("📝 診後照護醫囑、主治醫院與定時回診同步（Vet-to-Home Handoff）")
+    st.caption("儲存後即時同步至飼主儀表板、LINE「查看醫囑」卡片、一鍵撥號緊急聯絡、Google 行事曆與回診前自動推播。")
 
     diet_strategies = [
         "早期腎臟支持配方（適度控磷＋高適口性）",
@@ -502,6 +575,11 @@ elif view_role == role_options[1]:
     ]
 
     with st.form(f"vet_handoff_form_{cat_id}"):
+        h1, h2, h3 = st.columns([1.3, 1, 1.5])
+        f_vet_name = h1.text_input("主治動物醫院名稱", value=selected_cat.get("vet_name") or "", placeholder="例如：安心貓專科動物醫院")
+        f_vet_phone = h2.text_input("醫院聯絡電話（供 LINE 一鍵撥號）", value=selected_cat.get("vet_phone") or "", placeholder="例如：02-2960-1234")
+        f_vet_addr = h3.text_input("醫院地址（同步至行事曆地點）", value=selected_cat.get("vet_address") or "", placeholder="例如：新北市板橋區文化路一段...")
+
         v_col1, v_col2, v_col3 = st.columns([2, 1, 1])
         sel_diet_strategy = v_col1.selectbox("建議營養質地與飲食策略", diet_strategies)
         vet_target_food = v_col2.number_input(
@@ -518,13 +596,19 @@ elif view_role == role_options[1]:
             value=int(selected_cat.get("target_water_ml") or 180),
             step=10,
         )
+
+        d_col1, d_col2 = st.columns([1, 2])
+        enable_followup = d_col1.checkbox("設定下次建議回診日期", value=(followup_date is not None))
+        default_next_date = followup_date or (today_tw + timedelta(days=14))
+        next_f_date = d_col2.date_input("下次建議回診日（回診前 3 天與當天將自動 LINE 推播提醒）", value=default_next_date)
+
         vet_followup_note = st.text_area(
-            "診後照護重點與下次建議回診時機",
+            "診後照護重點與複查項目",
             value=vet_care_plan,
-            placeholder="例如：建議每日 1.5 包腎處方濕糧搭配 25g 乾糧；2 週後複查血磷與 HCT；若連續 24 小時拒食或牙齦偏白請提早聯繫醫院。",
+            placeholder="例如：建議每日 1.5 包腎處方濕糧搭配 25g 乾糧；回診複查血磷與 HCT；若連續 24 小時拒食請立即致電本院。",
             height=95,
         )
-        save_vet_plan = st.form_submit_button("🚀 同步醫囑至飼主與保母端", type="primary", use_container_width=True)
+        save_vet_plan = st.form_submit_button("🚀 同步醫囑、聯絡電話與回診排程", type="primary", use_container_width=True)
 
         if save_vet_plan:
             combined_plan = (
@@ -532,13 +616,16 @@ elif view_role == role_options[1]:
                 f"【醫師追蹤指示】{vet_followup_note.strip() or '依 2026 iCatCare 低壓力原則持續居家觀察，定期回診追蹤血檢。'}"
             )
             supabase.table("cats").update({
+                "vet_name": f_vet_name.strip(),
+                "vet_phone": f_vet_phone.strip(),
+                "vet_address": f_vet_addr.strip(),
+                "next_followup_date": next_f_date.isoformat() if enable_followup else None,
                 "target_food_g": int(vet_target_food),
                 "target_water_ml": int(vet_target_water),
                 "vet_care_plan": combined_plan,
             }).eq("id", cat_id).execute()
-            # 清除舊 SOP 快取，讓保母端下次直接吃到最新醫囑
             st.session_state.pop(f"sop_{cat_id}", None)
-            st.success(f"✅ 已將最新診後醫囑同步至「{selected_cat['name']}」的飼主看板、LINE Bot 與保母 SOP！")
+            st.success(f"✅ 已將最新醫囑、醫院直撥資訊與回診日同步至「{selected_cat['name']}」的雲端檔案與 LINE Bot！")
             st.rerun()
 
     st.divider()
