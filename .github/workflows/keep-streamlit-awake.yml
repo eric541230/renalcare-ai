@@ -1,0 +1,53 @@
+name: Keep Streamlit App Awake
+
+on:
+  schedule:
+    # 每天執行 2 次（UTC 00:00 與 12:00 ＝ 台灣時間 08:00 與 20:00）
+    - cron: '0 0,12 * * *'
+  workflow_dispatch: # 允許在 GitHub Actions 頁面隨時手動執行測試
+
+jobs:
+  wake-up:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Playwright & Chromium
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Visit & Wake Streamlit Dashboard
+        env:
+          STREAMLIT_URL: "https://renalcare-ai-rvc5vudftq2hiz5tddpktr.streamlit.app"
+        run: |
+          python - << 'EOF'
+          import os
+          from playwright.sync_api import sync_playwright
+
+          url = os.environ["STREAMLIT_URL"]
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              print(f"Visiting {url} ...")
+              page.goto(url, wait_until="domcontentloaded", timeout=60000)
+              page.wait_for_timeout(12000)
+
+              # 若偵測到 Streamlit 休眠畫面按鈕，自動點擊並等待喚醒
+              wake_btn = page.get_by_role("button", name="Yes, get this app back up!")
+              if wake_btn.count() > 0 and wake_btn.first.is_visible():
+                  print("App is sleeping. Clicking wake-up button...")
+                  wake_btn.first.click()
+                  page.wait_for_timeout(45000)
+                  print("Wake-up wait finished.")
+              else:
+                  print("App is already awake!")
+
+              print("Page title:", page.title())
+              browser.close()
+          EOF
