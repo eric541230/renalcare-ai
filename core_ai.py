@@ -9,6 +9,28 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from supabase import create_client, Client
 
+from rag_engine import retrieve_vet_guidelines
+
+# 1. 前置向量檢索 (~0.25 秒，不消耗額外 LLM 生成)
+rag_result = retrieve_vet_guidelines(supabase_client, user_message)
+
+# 2. 動態組裝給單次 Gemini 生成的 Prompt
+if rag_result["hit"]:
+    rag_instruction = (
+        f"\n\n{rag_result['context_block']}\n"
+        "【回答規則】請優先根據上述權威指引給予科學、溫和的說明，"
+        "並在回覆最末行加上「📚 參考依據：」列出實際引用到的指引名稱。"
+        "若同時觸發紅旗安全規則，請以緊急就醫警示為最優先。"
+    )
+else:
+    rag_instruction = (
+        "\n\n【回答規則】本次問題未命中特定權威知識條目，請以一般安全照護與同理心回覆，"
+        "嚴禁杜撰或自行捏造任何「參考依據／指南名稱」，且禁止診斷與開藥。"
+    )
+
+final_prompt = base_system_prompt + rag_instruction
+# 3. 照原本方式「只呼叫 1 次」Gemini 生成回覆即可！
+
 load_dotenv()
 
 # 自動備援模型清單（遇到 503 塞車時自動切換下一個）
