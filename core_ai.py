@@ -8,28 +8,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 from supabase import create_client, Client
-
 from rag_engine import retrieve_vet_guidelines
-
-# 1. 前置向量檢索 (~0.25 秒，不消耗額外 LLM 生成)
-rag_result = retrieve_vet_guidelines(supabase_client, user_message)
-
-# 2. 動態組裝給單次 Gemini 生成的 Prompt
-if rag_result["hit"]:
-    rag_instruction = (
-        f"\n\n{rag_result['context_block']}\n"
-        "【回答規則】請優先根據上述權威指引給予科學、溫和的說明，"
-        "並在回覆最末行加上「📚 參考依據：」列出實際引用到的指引名稱。"
-        "若同時觸發紅旗安全規則，請以緊急就醫警示為最優先。"
-    )
-else:
-    rag_instruction = (
-        "\n\n【回答規則】本次問題未命中特定權威知識條目，請以一般安全照護與同理心回覆，"
-        "嚴禁杜撰或自行捏造任何「參考依據／指南名稱」，且禁止診斷與開藥。"
-    )
-
-final_prompt = base_system_prompt + rag_instruction
-# 3. 照原本方式「只呼叫 1 次」Gemini 生成回覆即可！
 
 load_dotenv()
 
@@ -52,17 +31,26 @@ def call_gemini(contents, config=None):
     raise last_err
 
 
+# 保留供影像判讀與醫院端摘要使用的基礎安全準則
 CLINICAL_GUIDELINES = """
-【2026 iCatCare 貓慢性腎臟病(CKD)共識準則與共病照護摘要】
+【高齡腎貓照護與共病安全基準】
 1. 低壓力照護 (Cat Friendly)：高齡腎貓對運輸與醫院環境極度敏感，應透過居家連續追蹤與獸醫遠距協同分流，減少非必要就醫緊迫。
 2. 腎臟與 IRIS 分級參考：Stage 2 (CREA 1.6-2.8 mg/dL, SDMA 18-25 ug/dL)，血磷控制目標應 < 4.6 mg/dL。
 3. 常見共病指標（貧血／發炎／電解質）：
-   - 貧血 (CBC)：腎臟 EPO 減少易併發非再生性貧血，貓 HCT/PCV < 28% 須密切留意，< 20% 屬高風險；牙齦蒼白亦為居家觀察線索。
-   - 發炎與口炎：WBC 異常或 fSAA 升高提示體內發炎/感染；尿毒易引發牙齦紅腫口炎，常導致突然拒食。
-   - 電解質：多尿易致低血鉀（K+ < 3.5 mEq/L），可能造成無力、食慾低落。
+  - 貧血 (CBC)：腎臟 EPO 減少易併發非再生性貧血，貓 HCT/PCV < 28% 須密切留意，< 20% 屬高風險；牙齦蒼白亦為居家觀察線索。
+  - 發炎與口炎：WBC 異常或 fSAA 升高提示體內發炎/感染；尿毒易引發牙齦紅腫口炎，常導致突然拒食。
+  - 電解質：多尿易致低血鉀（K+ < 3.5 mEq/L），可能造成無力、食慾低落。
 4. 營養、體態與水分管理：維持穩定體重與肌肉量（BCS 1-9 分、MCS 肌肉評分）是關鍵；建議高含水腎臟處方濕糧或少量多餐溫熱食物，確保每日飲水達標（約 40-60 ml/kg）。
 5. 紅旗警訊 (Red Flags)：體重較基準下降 >= 5%、連續 > 24 小時完全拒食、頻繁嘔吐、排尿困難/無尿、牙齦嚴重蒼白或泛黃、極度嗜睡或呼吸急促，必須立即聯繫獸醫評估。
 6. 醫療界線：AI 僅提供照護趨勢整理與就醫分流參考，嚴禁進行醫療診斷、開立處方或建議調整藥物劑量。
+"""
+
+# 一般模式（未命中 RAG 時使用）的安全邊界，避免未檢索卻硬塞特定指南名稱
+GENERAL_SAFETY_BASELINE = """
+【居家照護安全底線】
+1. 以低壓力、溫柔陪伴為原則，避免建議強迫灌水或強行灌食。
+2. 關注飲食、飲水、體重、排尿與精神變化，並結合毛孩歷史紀錄與最新醫囑給予實用觀察方向。
+3. 嚴格醫療界線：僅供居家照護紀錄與就醫溝通參考，嚴禁進行醫療診斷、開立藥品或建議自行調整處方劑量。
 """
 
 
@@ -171,7 +159,7 @@ def check_red_flags(
 ) -> dict:
     reasons = []
     urgent_keywords = [
-        "吐血", "抽搐", "尿不出來", "一整天沒尿", "呼吸困難", "張口呼吸",
+        "吐血", "抽搐", "尿不出來", "排尿困難", "一整天沒尿", "呼吸困難", "張口呼吸",
         "癱軟", "昏迷", "牙齦發白", "牙齦蒼白", "牙齦很白", "牙齦發黃",
     ]
     for kw in urgent_keywords:
@@ -216,7 +204,7 @@ def check_red_flags(
     }
 
 
-# === 2. 單次呼叫引擎：提取寫庫 ＋ 自由 Gen AI 問答 ＋ 異常通知判斷 ===
+# === 2. 門檻分流 RAG ＋ 單次呼叫引擎（提取寫庫 ＋ 循證/一般問答 ＋ 異常通知判斷）===
 def handle_owner_message(
     cat_id: int,
     user_text: str,
@@ -248,18 +236,46 @@ def handle_owner_message(
     except Exception:
         labs = []
 
+    # Step 1: 前置向量檢索 (Threshold-Gated RAG，約 0.25 秒；純記帳短句自動跳過)
+    rag_result = retrieve_vet_guidelines(
+        supabase_client=supabase,
+        user_text=user_text,
+        gemini_client=ai_client,
+    )
+
+    # Step 2: 依 RAG 命中結果動態組裝知識區段與引用規則（單次 LLM 生成）
+    if rag_result["hit"]:
+        sources_str = "、".join(rag_result["sources"])
+        knowledge_section = f"""
+{rag_result["context_block"]}
+
+【循證引用規則（RAG 已命中）】
+- 請優先依據上述權威獸醫指引內容給予科學、溫和且具同理心的建議。
+- 請在 reply_text 的最末行加上「📚 參考依據：{sources_str}」。
+- 嚴禁捏造清單之外的其他指南名稱。
+"""
+    else:
+        knowledge_section = f"""
+{GENERAL_SAFETY_BASELINE}
+
+【一般回覆規則（RAG 未命中特定條目）】
+- 本次訊息未命中特定權威知識條目，請結合毛孩檔案與近期紀錄，以一般安全照護與同理心自然回覆。
+- 嚴禁在 reply_text 中自行杜撰或加上「📚 參考依據：」或任何指南名稱。
+"""
+
     role_label = "代顧保母" if recorder_role == "sitter" else "飼主"
 
     unified_prompt = f"""
-你是「RenalCare AI」，一位專業、溫暖且懂貓的高齡腎貓居家照護 AI 夥伴（同時關注腎臟、貧血、發炎與體態口炎等共病）。
+你是「RenalCare AI」，一位專業、溫暖且懂貓的高齡腎貓與慢病貓居家照護 AI 夥伴（同時關注腎臟、貧血、發炎、口炎與泌尿道健康）。
 請在「單一次思考」中完成：(1) 判斷是否為照護紀錄並提取數值，(2) 判斷是否出現臨床異常徵兆，(3) 生成自然有溫度的繁體中文對話回覆。
 
-【參考臨床準則】
-{CLINICAL_GUIDELINES}
+{knowledge_section}
 
 【毛孩檔案】
 - 名字：{cat.get('name', '毛孩')}（{cat.get('age_years', '?')}歲，{cat.get('ckd_stage', 'CKD')}）
 - 基準體重：{cat.get('baseline_weight_kg')} kg｜每日目標：食量 {cat.get('target_food_g')}g、飲水 {cat.get('target_water_ml')}ml
+- 共病與照護備註：{cat.get('notes') or '無'}
+- 獸醫診後醫囑與營養計畫：{cat.get('vet_care_plan') or '尚無特定醫囑'}
 - 已累積照護紀錄：{total_logs} 筆
 
 【最近 7 筆照護紀錄（新到舊）】
@@ -273,9 +289,9 @@ def handle_owner_message(
 - 訊息內容：{user_text}
 
 【回覆風格與規則】
-1. 像真人照護顧問自然對話，篇幅控制在 120～250 字，適合手機 LINE 閱讀。
+1. 像真人照護顧問自然對話，篇幅控制在 120～260 字，適合手機 LINE 閱讀。
 2. 若對方在回報食量／飲水／體重或身體狀況：自然確認已記下數據；若有缺口可溫柔提醒補水或少量多餐技巧。
-3. 若對方在提問（包含腎指數、貧血、發炎、口炎或近期趨勢）：請結合上方紀錄與最新血檢給出具體實用的居家觀察建議，並自然註明參考 2026 iCatCare 指南。
+3. 若對方在提問（包含腎指數、貧血、發炎、口炎、營養混餵或泌尿道問題）：請結合上方知識與最新血檢給出具體實用的居家觀察建議。
 4. 若發訊者表現出焦慮或自責（is_anxious=True）：先真誠同理安撫，肯定對方已細心累積 {total_logs} 次照護紀錄。
 5. 若角色為「代顧保母」：以協助代顧的實務口吻提醒操作重點，絕不提及飼主私人的情緒紀錄；若發現異常（is_abnormal_observation=True），溫和告知系統已同步通知主人。
 6. 嚴格醫療界線：絕不進行醫療診斷、不開藥、不建議自行調整藥物劑量。
@@ -317,6 +333,11 @@ def handle_owner_message(
     )
 
     final_reply = parsed.reply_text.strip()
+
+    # 若 RAG 命中但模型漏寫結尾出處，由程式確定性補齊，確保可溯源一致性
+    if rag_result["hit"] and rag_result["sources"] and "參考依據" not in final_reply:
+        final_reply = f"{final_reply}\n\n📚 參考依據：{'、'.join(rag_result['sources'])}"
+
     if guardrail["is_red_flag"]:
         final_reply = f"{guardrail['mandatory_warning']}\n\n{final_reply}"
 
@@ -337,6 +358,11 @@ def handle_owner_message(
             "weight_kg": parsed.weight_kg,
             "is_anxious": parsed.is_anxious,
             "summary_note": parsed.summary_note,
+        },
+        "rag": {
+            "hit": rag_result["hit"],
+            "sources": rag_result["sources"],
+            "match_count": len(rag_result["chunks"]),
         },
         "guardrail": guardrail,
         "should_notify_owner": should_notify_owner,
@@ -380,7 +406,7 @@ def generate_vet_soap(cat_id: int) -> dict:
 - S (Subjective)：客觀行為與飲食趨勢摘要（不包含飼主私人情緒）
 - O (Objective)：體重變化百分比、近 14 天平均攝食/飲水、最新血檢數值對比（包含腎指數，以及若有紀錄之貧血 HCT、發炎 WBC/fSAA、血鉀等共病指標）
 - A (Assessment 風險分流提示)：標註是否觸發紅旗或共病警訊，提供「居家觀察 vs. 建議回診」之資訊整理（禁止越界下診斷）
-- P (Plan 照護協同建議)：依據 2026 iCatCare 指南列出待與獸醫確認的照護重點
+- P (Plan 照護協同建議)：依據 2026 iCatCare 與 IRIS 指南列出待與獸醫確認的照護重點
 
 數據：{json.dumps(his_payload, ensure_ascii=False)}
 """
@@ -399,6 +425,7 @@ def generate_sitter_sop(cat_id: int) -> str:
 - 包含：嚴格遵照上方獸醫營養計畫的餵食與補水技巧、低壓力互動原則、以及必須立刻拍照或文字回報的紅旗狀況（含拒食、嘔吐、牙齦蒼白或異常排尿）。
 """
     return call_gemini(contents=prompt).text.strip()
+
 
 def _detect_image_mime(image_bytes: bytes) -> str:
     if image_bytes.startswith(b"\x89PNG"):
@@ -444,27 +471,29 @@ def handle_image_message(
 - 基準體重：{cat.get('baseline_weight_kg')} kg｜每日目標：食量 {cat.get('target_food_g')}g、飲水 {cat.get('target_water_ml')}ml
 - 共病與照護備註：{cat.get('notes') or '無'}
 - 獸醫診後醫囑與營養計畫：{cat.get('vet_care_plan') or '尚無特定醫囑'}
-- 已累積照護紀錄：{total_logs} 筆
+
+【歷史血檢紀錄（供趨勢對比）】
+{json.dumps(prev_labs, ensure_ascii=False) if prev_labs else "尚無歷史血檢紀錄"}
 
 【五類圖片自動分流規則】
 1. 血檢／尿檢報告（blood_test）— 不限腎臟單，支援血球 CBC、生化、fSAA 發炎、離子、尿檢：
-   - 精準提取 test_date（YYYY-MM-DD）、腎臟指標（BUN/CREA/SDMA/PHOS）、貧血指標（HCT/PCV、HGB）、發炎指標（WBC、fSAA）、血鉀（K+）、肝指數（ALT），以及其餘關鍵指標放入 other_metrics。
-   - 若單位為 mmol/L 或 umol/L，請於欄位盡量換算為台灣動物醫院常用單位（BUN/CREA/PHOS 為 mg/dL，HCT 為 %）並在回覆說明。
-   - 在 reply_text 中分區條列重點（腎臟／貧血／發炎／電解質與其他），並與歷史紀錄白話對比變化趨勢，嚴禁自行診斷或建議改藥。
+  - 精準提取 test_date（YYYY-MM-DD）、腎臟指標（BUN/CREA/SDMA/PHOS）、貧血指標（HCT/PCV、HGB）、發炎指標（WBC、fSAA）、血鉀（K+）、肝指數（ALT），以及其餘關鍵指標放入 other_metrics。
+  - 若單位為 mmol/L 或 umol/L，請於欄位盡量換算為台灣動物醫院常用單位（BUN/CREA/PHOS 為 mg/dL，HCT 為 %）並在回覆說明。
+  - 在 reply_text 中分區條列重點（腎臟／貧血／發炎／電解質與其他），並與歷史紀錄白話對比變化趨勢，嚴禁自行診斷或建議改藥。
 2. 貓罐頭／飼料營養標示（pet_food_label）：
-   - 讀取水分（%）、磷（% 或 mg）與熱量（kcal/100g），計算乾物磷比 = 磷(%) / (100 - 水分(%)) * 100 與 mg/100kcal。
-   - 開頭標示燈號（🟢 適合 / 🟡 需留意 / 🔴 不建議 / ⚪ 標示不足）。未標示磷含量時務必誠實回答「標示不足」，不可猜測。
-   - 若為一般商業主食罐，簡要提醒「低磷僅為指標之一，臨床腎臟處方飲食同時兼顧蛋白質消化率、EPA/DHA 與營養完整性，建議與主治獸醫確認是否適合搭配乾濕混餵」。
+  - 讀取水分（%）、磷（% 或 mg）與熱量（kcal/100g），計算乾物磷比 = 磷(%) / (100 - 水分(%)) * 100 與 mg/100kcal。
+  - 開頭標示燈號（🟢 適合 / 🟡 需留意 / 🔴 不建議 / ⚪ 標示不足）。未標示磷含量時務必誠實回答「標示不足」，不可猜測。
+  - 若為一般商業主食罐，簡要提醒「低磷僅為指標之一，臨床腎臟處方飲食同時兼顧蛋白質消化率、EPA/DHA 與營養完整性，建議與主治獸醫確認是否適合搭配乾濕混餵」。
 3. 貓咪牙齦與口腔照片（cat_gum_check）：
-   - 觀察牙齦黏膜色澤（健康粉紅 vs. 蒼白發白提示貧血風險 vs. 泛黃提示黃疸風險）與牙齦邊緣有無紅腫潰瘍（尿毒性口炎風險）。
-   - 必須在回覆提醒：「手機白平衡與室內黃光可能影響色澤判讀，建議於自然白光下拍攝；本結果僅供居家輔助篩檢，不能取代血檢 HCT 或獸醫觸診。」
-   - 若判斷為蒼白、泛黃或明顯紅腫發炎，將 is_abnormal_finding 設為 true 並結合最新 HCT 紀錄提醒回診確認。
+  - 觀察牙齦黏膜色澤（健康粉紅 vs. 蒼白發白提示貧血風險 vs. 泛黃提示黃疸風險）與牙齦邊緣有無紅腫潰瘍（尿毒性口炎風險）。
+  - 必須在回覆提醒：「手機白平衡與室內黃光可能影響色澤判讀，建議於自然白光下拍攝；本結果僅供居家輔助篩檢，不能取代血檢 HCT 或獸醫觸診。」
+  - 若判斷為蒼白、泛黃或明顯紅腫發炎，將 is_abnormal_finding 設為 true 並結合最新 HCT 紀錄提醒回診確認。
 4. 貓咪體態全身照片（cat_body_check）：
-   - 依國際 BCS（1～9 分）觀察俯視腰身與側面腹線，並提醒留意高齡腎貓常見的脊椎／骨盆肌肉流失（MCS）。
-   - 必須提醒：「長毛或拍攝角度會影響視覺評估，建議搭配雙手輕摸肋骨與脊椎觸感做雙重確認。」
-   - 若明顯過瘦（BCS <= 3）或顯著凹陷消瘦，將 is_abnormal_finding 設為 true。
+  - 依國際 BCS（1～9 分）觀察俯視腰身與側面腹線，並提醒留意高齡腎貓常見的脊椎／骨盆肌肉流失（MCS）。
+  - 必須提醒：「長毛或拍攝角度會影響視覺評估，建議搭配雙手輕摸肋骨與脊椎觸感做雙重確認。」
+  - 若明顯過瘦（BCS <= 3）或顯著凹陷消瘦，將 is_abnormal_finding 設為 true。
 5. 其他照片（other）：
-   - 親切簡短回應，並提醒可直接拍「全套血檢報告」、「罐頭營養標示」、「自然光牙齦照」或「貓咪俯視／側面體態照」傳上來分析。
+  - 親切簡短回應，並提醒可直接拍「全套血檢報告」、「罐頭營養標示」、「自然光牙齦照」或「貓咪俯視／側面體態照」傳上來分析。
 """
 
     res = call_gemini(
@@ -597,6 +626,10 @@ def handle_image_message(
 
 
 if __name__ == "__main__":
-    print("=== 測試：文字異常偵測 ===")
+    print("=== 測試 1：RAG 命中與引用 ===")
+    out_rag = handle_owner_message(1, "腎貓一定要100%吃處方糧嗎？可以強迫灌水嗎？", "飼主", "owner")
+    print(f"RAG 命中：{out_rag['rag']}\n{out_rag['reply_text']}\n")
+
+    print("=== 測試 2：文字異常偵測 ===")
     out = handle_owner_message(1, "咪醬剛才吐了兩次白沫，晚餐都沒吃", "保母小陳", "sitter")
     print(f"需推播主人：{out['should_notify_owner']}｜摘要：{out['alert_summary']}\n{out['reply_text']}")
