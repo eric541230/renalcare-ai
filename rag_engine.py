@@ -38,20 +38,28 @@ def should_query_rag(user_text: str) -> bool:
     text = (user_text or "").strip()
     if len(text) < 4:
         return False
-    # 若包含疑問詞、症狀、營養、血檢或泌尿關鍵字，必定走 RAG
-    trigger_keywords = (
+
+    # 1. 有明確疑問詞或臨床異常症狀，一律進入 RAG 檢索
+    question_or_symptom_keywords = (
         "嗎", "?", "？", "怎麼", "為什麼", "可以", "建議", "標準", "正常",
-        "磷", "處方", "乾糧", "濕糧", "罐頭", "灌水", "喝水", "補水",
-        "不吃", "挑食", "嘔吐", "貧血", "牙齦", "血鉀", "發炎", "體重",
-        "腎", "BUN", "CREA", "SDMA", "HCT", "fSAA",
-        "尿", "砂盆", "血尿", "頻尿", "緊迫", "壓力", "看醫生", "回診", "保母"
+        "不吃", "拒食", "挑食", "嘔吐", "吐", "貧血", "牙齦", "血鉀", "發炎",
+        "血尿", "頻尿", "尿不出", "無尿", "緊迫", "壓力", "看醫生", "回診",
+        "抽搐", "癱軟", "呼吸",
     )
-    if any(k in text for k in trigger_keywords):
+    if any(k in text for k in question_or_symptom_keywords):
         return True
-    # 純短句且像「吃120g 喝100ml」則跳過檢索以省延遲
-    if len(text) <= 18 and re.search(r"\d+\s*(g|克|ml|毫升|kg|公斤)", text, re.I):
+
+    # 2. 純粹數值記帳短句（含 g/ml/kg 且無疑問或異常詞），直接跳過檢索省延遲
+    if len(text) <= 25 and re.search(r"\d+\s*(g|克|ml|毫升|kg|公斤)", text, re.I):
         return False
-    return True
+
+    # 3. 其餘營養、血檢或照護專有名詞，進入 RAG 檢索
+    topic_keywords = (
+        "磷", "處方", "乾糧", "濕糧", "罐頭", "灌水", "喝水", "補水",
+        "體重", "腎", "BUN", "CREA", "SDMA", "HCT", "fSAA",
+        "尿", "砂盆", "保母",
+    )
+    return any(k in text for k in topic_keywords)
 
 
 def retrieve_vet_guidelines(

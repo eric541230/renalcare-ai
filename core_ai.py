@@ -1,3 +1,4 @@
+import time
 import os
 import re
 import json
@@ -15,19 +16,36 @@ load_dotenv()
 # 自動備援模型清單（遇到 503 塞車時自動切換下一個）
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
-# 初始化 Gemini 與 Supabase 客戶端
-ai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+# 初始化 Gemini 與 Supabase 客戶端（設定 25 秒逾時與快速失敗，避免卡死）
+ai_client = genai.Client(
+    api_key=os.getenv("GEMINI_API_KEY"),
+    http_options=types.HttpOptions(
+        timeout=25_000,  # 單次 HTTP 請求上限 25 秒（單位為毫秒）
+        retry_options=types.HttpRetryOptions(
+            attempts=2,       # 將底層重試從預設 5 次降為 2 次，快速切換備援模型
+            initial_delay=1.0,
+            max_delay=4.0,
+        ),
+    ),
+)
 supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
 
 
-def call_gemini(contents, config=None):
+def call_gemini(contents, config=None, max_rounds: int = 3):
     last_err = None
-    for m in MODELS:
-        try:
-            return ai_client.models.generate_content(model=m, contents=contents, config=config)
-        except Exception as e:
-            last_err = e
-            print(f"[備援提示] {m} 忙碌或不可用，自動切換下一個模型...")
+    for round_idx in range(max_rounds):
+        for m in MODELS:
+            try:
+                return ai_client.models.generate_content(
+                    model=m, contents=contents, config=config
+                )
+            except Exception as e:
+                last_err = e
+                print(f"[備援提示] 第 {round_idx + 1} 輪 {m} 忙碌或不可用（{type(e).__name__}），切換下一個..." flush=True)
+        if round_idx < max_rounds - 1:
+            wait_sec = 2 ** (round_idx + 1)
+            print(f"[重試等待] 所有模型暫時壅塞，{wait_sec} 秒後重試...")
+            time.sleep(wait_sec)
     raise last_err
 
 
