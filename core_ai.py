@@ -41,7 +41,7 @@ def call_gemini(contents, config=None, max_rounds: int = 3):
                 )
             except Exception as e:
                 last_err = e
-                print(f"[備援提示] 第 {round_idx + 1} 輪 {m} 忙碌或不可用（{type(e).__name__}），切換下一個..." flush=True)
+                print(f"[備援提示] 第 {round_idx + 1} 輪 {m} 忙碌或不可用（{type(e).__name__}），切換下一個...", flush=True)
         if round_idx < max_rounds - 1:
             wait_sec = 2 ** (round_idx + 1)
             print(f"[重試等待] 所有模型暫時壅塞，{wait_sec} 秒後重試...")
